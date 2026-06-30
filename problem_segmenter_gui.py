@@ -235,7 +235,7 @@ def ocr_number(img: np.ndarray, a: dict, tess_path: str | None) -> int | None:
 
 
 def crop_boxes(ordered: list, img: np.ndarray, cfg: dict) -> None:
-    """각 앵커에 bbox를 in-place로 추가."""
+    """각 앵커에 bbox와 is_last_in_column을 in-place로 추가."""
     H, W = img.shape[:2]
     gutter = W // 2
     Ls = [a for a in ordered if a["col"] == "L"]
@@ -245,12 +245,20 @@ def crop_boxes(ordered: list, img: np.ndarray, cfg: dict) -> None:
     right_x1 = min(W - cfg["edge"], W - left_x0)
     ranges = {"L": (left_x0, gutter - 12), "R": (gutter + 12, right_x1)}
 
+    min_h = cfg.get("min_crop_height", int(80 * (cfg["foot"] / 110)))
+
     for colname, lst in (("L", Ls), ("R", Rs)):
         x0, x1 = ranges[colname]
         for j, a in enumerate(lst):
-            y0 = max(0, a["y"] - 12)
-            y1 = lst[j + 1]["y"] - 14 if j + 1 < len(lst) else H - cfg["foot"]
+            is_last = j + 1 >= len(lst)
+            y0 = max(0, a["y"] - cfg["top_padding"])
+            if not is_last:
+                y1 = lst[j + 1]["y"] - cfg["bottom_cut_before_next"]
+            else:
+                y1 = H - cfg["foot"] - cfg["last_problem_extra_cut"]
+            y1 = max(y0 + min_h, y1)
             a["bbox"] = [int(x0), int(y0), int(x1), int(y1)]
+            a["is_last_in_column"] = is_last
 
 
 def trim_whitespace(img_crop: np.ndarray, padding: int = 20,
@@ -383,18 +391,22 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
 
         s = dpi / 200.0
         cfg = {
-            "hsv_lo":     [145, 110,  70],
-            "hsv_hi":     [165, 255, 255],
-            "top_ignore": int(150 * s),
-            "h_min":      int( 25 * s),
-            "h_max":      int( 44 * s),
-            "w_min":      int( 16 * s),
-            "w_max":      int( 44 * s),
-            "area_min":   int(250 * s * s),
-            "fill_max":   0.68,
-            "left_tol":   int( 34 * s),
-            "edge":       int(120 * s),
-            "foot":       int(110 * s),
+            "hsv_lo":                  [145, 110,  70],
+            "hsv_hi":                  [165, 255, 255],
+            "top_ignore":              int(150 * s),
+            "h_min":                   int( 25 * s),
+            "h_max":                   int( 44 * s),
+            "w_min":                   int( 16 * s),
+            "w_max":                   int( 44 * s),
+            "area_min":                int(250 * s * s),
+            "fill_max":                0.68,
+            "left_tol":                int( 34 * s),
+            "edge":                    int(120 * s),
+            "foot":                    int(110 * s),
+            "top_padding":             int(params["top_padding"] * s),
+            "bottom_cut_before_next":  int(params["bottom_cut_before_next"] * s),
+            "last_problem_extra_cut":  int(params["last_extra_cut"] * s),
+            "min_crop_height":         int(80 * s),
         }
 
         img_dir = os.path.join(out_dir, "images")
@@ -449,13 +461,15 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
                     cv2.imwrite(os.path.join(img_dir, fname), crop,
                                 [cv2.IMWRITE_PNG_COMPRESSION, 3])
                     db.append({
-                        "id":           a["id"],
-                        "page":         page,
-                        "column":       a["col"],
-                        "bbox":         a["bbox"],
-                        "image":        f"images/{fname}",
-                        "ocr_raw":      a["ocr"],
-                        "ocr_mismatch": a["ocr_mismatch"],
+                        "id":                    a["id"],
+                        "page":                  page,
+                        "column":                a["col"],
+                        "bbox":                  a["bbox"],
+                        "image":                 f"images/{fname}",
+                        "ocr_raw":               a["ocr"],
+                        "ocr_mismatch":          a["ocr_mismatch"],
+                        "is_last_in_column":     a["is_last_in_column"],
+                        "last_problem_extra_cut": params["last_extra_cut"] if a["is_last_in_column"] else 0,
                     })
 
                 cv2.imwrite(
@@ -651,6 +665,30 @@ class App(tk.Tk):
             row=r, column=0, columnspan=3, sticky="w", **P)
         r += 1
 
+        ttk.Label(root, text="위쪽 여백\n(px, 200DPI 기준)").grid(
+            row=r, column=0, sticky="w", **P)
+        self.top_padding_var = tk.StringVar(value="8")
+        ttk.Entry(root, textvariable=self.top_padding_var, width=6).grid(
+            row=r, column=1, sticky="w", **P)
+        r += 1
+
+        ttk.Label(root, text="다음 문제 전 아래 컷\n(px, 200DPI 기준)").grid(
+            row=r, column=0, sticky="w", **P)
+        self.bottom_cut_var = tk.StringVar(value="30")
+        ttk.Entry(root, textvariable=self.bottom_cut_var, width=6).grid(
+            row=r, column=1, sticky="w", **P)
+        r += 1
+
+        ttk.Label(root, text="마지막 문제 추가 컷\n(px, 200DPI 기준)").grid(
+            row=r, column=0, sticky="w", **P)
+        self.last_extra_cut_var = tk.StringVar(value="100")
+        ttk.Entry(root, textvariable=self.last_extra_cut_var, width=6).grid(
+            row=r, column=1, sticky="w", **P)
+        ttk.Label(root, text="↑ 정답/해설이 잘리면 120~150으로 늘리세요",
+                  foreground="gray", font=("", 8)).grid(
+            row=r, column=2, sticky="w", **P)
+        r += 1
+
         # ── 실행 ──────────────────────────────────────────────────────────────
         ttk.Separator(root, orient="horizontal").grid(
             row=r, column=0, columnspan=3, sticky="ew", pady=(12, 2))
@@ -792,6 +830,12 @@ class App(tk.Tk):
         self.progress_bar.start(10)
         self._set_result("")
 
+        def _int_or(var, default):
+            try:
+                return int(var.get())
+            except ValueError:
+                return default
+
         params = {
             "pdf":                     self.pdf_var.get(),
             "out_dir":                 self.out_var.get(),
@@ -802,8 +846,11 @@ class App(tk.Tk):
             "start_num":               int(self.start_num_var.get()),
             "end_num":                 int(self.end_num_var.get()),
             "dpi":                     int(self.dpi_var.get()),
-            "trim_whitespace_enabled": self.trim_var.get(),
-            "pdftoppm_cmd":            dep["pdftoppm_cmd"],
+            "trim_whitespace_enabled":  self.trim_var.get(),
+            "top_padding":              _int_or(self.top_padding_var, 8),
+            "bottom_cut_before_next":   _int_or(self.bottom_cut_var, 30),
+            "last_extra_cut":           _int_or(self.last_extra_cut_var, 100),
+            "pdftoppm_cmd":             dep["pdftoppm_cmd"],
             "tess_path":               dep["tess_path"],
         }
         threading.Thread(
