@@ -293,41 +293,74 @@ def draw_overlay(img: np.ndarray, ordered: list) -> np.ndarray:
     return out
 
 
-def generate_review_html(meta: dict, out_dir: str) -> str:
-    rows = []
-    for p in meta["problems"]:
-        border = "3px solid #e53e3e" if p.get("ocr_mismatch") else "2px solid #e2e8f0"
-        badge = " <span style='color:#e53e3e'>⚠ OCR불일치</span>" if p.get("ocr_mismatch") else ""
-        rows.append(
-            f'<div class="card" style="border:{border}">'
-            f'<p class="label">{p["id"]}{badge}</p>'
-            f'<img src="{p["image"]}" loading="lazy" alt="{p["id"]}">'
-            f'<p class="meta">p{p["page"]} | 컬럼 {p["column"]}</p>'
-            f"</div>"
+def _problem_sort_key(p: dict):
+    """prefix 알파벳순 → 같은 prefix 안에서 문제번호 오름차순."""
+    pfx = p.get("prefix", p["id"][:1])
+    num_str = p["id"][len(pfx):]
+    num = int(num_str) if num_str.isdigit() else 0
+    return (pfx, num)
+
+
+def generate_review_html(db: dict, out_dir: str) -> str:
+    """누적 DB 전체를 기준으로 review.html 생성. prefix별 섹션으로 구성."""
+    problems = sorted(db.get("problems", []), key=_problem_sort_key)
+    textbook = db.get("textbook", "")
+    total    = db.get("total_count", len(problems))
+
+    # prefix별로 그룹화
+    groups: dict[str, list] = {}
+    for p in problems:
+        pfx = p.get("prefix", p["id"][:1])
+        groups.setdefault(pfx, []).append(p)
+
+    sections = []
+    for pfx in sorted(groups.keys()):
+        cards = []
+        for p in groups[pfx]:
+            border = "3px solid #e53e3e" if p.get("ocr_mismatch") else "2px solid #e2e8f0"
+            badge  = " <span style='color:#e53e3e'>⚠ OCR불일치</span>" if p.get("ocr_mismatch") else ""
+            last_badge = " <span style='color:#805ad5'>★마지막</span>" if p.get("is_last_in_column") else ""
+            cards.append(
+                f'<div class="card" style="border:{border}">'
+                f'<p class="label">{p["id"]}{badge}{last_badge}</p>'
+                f'<img src="{p["image"]}" loading="lazy" alt="{p["id"]}">'
+                f'<p class="meta">p{p["page"]} | 컬럼 {p["column"]}</p>'
+                f"</div>"
+            )
+        run_info = next((r for r in db.get("runs", []) if r.get("prefix") == pfx), {})
+        ocr_str  = run_info.get("ocr_agreement", "?")
+        sections.append(
+            f'<h2 class="section-title">{pfx}단원 — {len(groups[pfx])}문제'
+            f'  <small>OCR 일치율 {ocr_str}</small></h2>'
+            f'<div class="grid">{"".join(cards)}</div>'
         )
 
     warn_html = ""
-    if meta.get("warnings"):
-        items = "".join(f"<li>{w}</li>" for w in meta["warnings"])
+    if db.get("warnings"):
+        items = "".join(f"<li>{w}</li>" for w in db["warnings"])
         warn_html = (
             '<div class="warn-box"><h2>⚠ 검수 권장 항목</h2>'
             f"<ul>{items}</ul></div>"
         )
 
-    count_status = "✅ 개수 일치" if meta["count"] == meta["expected_count"] else (
-        f"⚠ 실제 {meta['count']}개 / 예상 {meta['expected_count']}개"
+    runs_summary = "  ".join(
+        f'{r["prefix"]}: {r.get("count","?")}개'
+        for r in sorted(db.get("runs", []), key=lambda r: r.get("prefix", ""))
     )
 
     html = f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="UTF-8">
-<title>문제 검수 — {meta.get('textbook','')} {meta.get('prefix','')}단원</title>
+<title>문제 검수 — {textbook}</title>
 <style>
   *, *::before, *::after {{ box-sizing: border-box; }}
   body {{ font-family: 'Noto Sans KR', sans-serif; background: #f7fafc;
           color: #2d3748; margin: 0; padding: 24px; }}
   h1   {{ font-size: 1.4rem; margin-bottom: 12px; }}
+  .section-title {{ font-size: 1.1rem; margin: 24px 0 10px;
+                    border-left: 4px solid #4a90d9; padding-left: 10px; }}
+  .section-title small {{ font-size: .8rem; color: #718096; font-weight: normal; }}
   .summary {{ background:#fff; border-radius:8px; padding:14px 18px;
               margin-bottom:20px; box-shadow:0 1px 3px rgba(0,0,0,.1);
               display:flex; flex-wrap:wrap; gap:16px; font-size:.9rem; }}
@@ -336,7 +369,7 @@ def generate_review_html(meta: dict, out_dir: str) -> str:
                padding:14px 18px; margin-bottom:20px; }}
   .warn-box h2 {{ margin:0 0 8px; font-size:1rem; color:#c53030; }}
   .warn-box ul {{ margin:0; padding-left:20px; font-size:.88rem; }}
-  .grid {{ display:flex; flex-wrap:wrap; gap:16px; }}
+  .grid {{ display:flex; flex-wrap:wrap; gap:16px; margin-bottom: 8px; }}
   .card {{ background:#fff; border-radius:8px; padding:12px;
            max-width:420px; box-shadow:0 1px 3px rgba(0,0,0,.08); }}
   .card img {{ max-width:100%; display:block; border-radius:4px; }}
@@ -345,16 +378,13 @@ def generate_review_html(meta: dict, out_dir: str) -> str:
 </style>
 </head>
 <body>
-<h1>문제 검수 뷰어 — {meta.get('textbook','')} · {meta.get('prefix','')}단원</h1>
+<h1>문제 검수 뷰어 — {textbook}</h1>
 <div class="summary">
-  <div>총 추출: <span>{meta['count']}개</span></div>
-  <div>예상 문제: <span>{meta['expected_count']}개</span></div>
-  <div>상태: <span>{count_status}</span></div>
-  <div>범위: <span>{meta.get('prefix','')}{meta.get('start','')} ~ {meta.get('last_id','')}</span></div>
-  <div>OCR 일치율: <span>{meta.get('ocr_agreement','?')}</span></div>
+  <div>누적 총 문제: <span>{total}개</span></div>
+  <div>단원별: <span>{runs_summary if runs_summary else "—"}</span></div>
 </div>
 {warn_html}
-<div class="grid">{''.join(rows)}</div>
+{''.join(sections)}
 </body>
 </html>"""
 
@@ -410,7 +440,7 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
         }
 
         img_dir = os.path.join(out_dir, "images")
-        dbg_dir = os.path.join(out_dir, "debug")
+        dbg_dir = os.path.join(out_dir, "debug", prefix)
         os.makedirs(img_dir, exist_ok=True)
         os.makedirs(dbg_dir, exist_ok=True)
 
@@ -461,14 +491,15 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
                     cv2.imwrite(os.path.join(img_dir, fname), crop,
                                 [cv2.IMWRITE_PNG_COMPRESSION, 3])
                     db.append({
-                        "id":                    a["id"],
-                        "page":                  page,
-                        "column":                a["col"],
-                        "bbox":                  a["bbox"],
-                        "image":                 f"images/{fname}",
-                        "ocr_raw":               a["ocr"],
-                        "ocr_mismatch":          a["ocr_mismatch"],
-                        "is_last_in_column":     a["is_last_in_column"],
+                        "id":                     a["id"],
+                        "prefix":                 prefix,
+                        "page":                   page,
+                        "column":                 a["col"],
+                        "bbox":                   a["bbox"],
+                        "image":                  f"images/{fname}",
+                        "ocr_raw":                a["ocr"],
+                        "ocr_mismatch":           a["ocr_mismatch"],
+                        "is_last_in_column":      a["is_last_in_column"],
                         "last_problem_extra_cut": params["last_extra_cut"] if a["is_last_in_column"] else 0,
                     })
 
@@ -497,32 +528,85 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
             )
 
         ocr_agreement = f"{ocr_ok}/{ocr_tot}" if tess_path else "OCR 비활성화"
-        meta = {
-            "textbook":       textbook,
+        last_id       = f"{prefix}{num - 1}"
+
+        # ── 기존 db.json 로드 (없으면 빈 구조) ───────────────────────────────
+        db_path = os.path.join(out_dir, "db.json")
+        if os.path.isfile(db_path):
+            with open(db_path, encoding="utf-8") as f:
+                existing = json.load(f)
+            # 구버전(단일 run) 포맷 호환 처리
+            if "runs" not in existing:
+                old_run = {k: v for k, v in existing.items()
+                           if k not in ("problems", "warnings")}
+                existing = {
+                    "textbook":    existing.get("textbook", textbook),
+                    "total_count": 0,
+                    "problems":    existing.get("problems", []),
+                    "runs":        [old_run] if old_run else [],
+                    "warnings":    existing.get("warnings", []),
+                }
+        else:
+            existing = {
+                "textbook":    textbook,
+                "total_count": 0,
+                "problems":    [],
+                "runs":        [],
+                "warnings":    [],
+            }
+
+        # ── problems upsert (id 기준) ─────────────────────────────────────────
+        all_problems: dict = {p["id"]: p for p in existing["problems"]}
+        for p in db:
+            all_problems[p["id"]] = p
+
+        # ── run upsert (prefix 기준) ──────────────────────────────────────────
+        run_entry = {
             "prefix":         prefix,
             "start":          start_num,
             "end":            end_num,
             "pages":          pages,
             "count":          actual,
             "expected_count": expected_count,
-            "last_id":        f"{prefix}{num - 1}",
+            "last_id":        last_id,
             "ocr_agreement":  ocr_agreement,
-            "problems":       db,
-            "warnings":       warnings,
+            "crop_settings":  {
+                "top_padding":            params["top_padding"],
+                "bottom_cut_before_next": params["bottom_cut_before_next"],
+                "last_extra_cut":         params["last_extra_cut"],
+                "dpi":                    dpi,
+            },
         }
-        with open(os.path.join(out_dir, "db.json"), "w", encoding="utf-8") as f:
-            json.dump(meta, f, ensure_ascii=False, indent=2)
+        all_runs = [r for r in existing["runs"] if r.get("prefix") != prefix]
+        all_runs.append(run_entry)
+        all_runs.sort(key=lambda r: r.get("prefix", ""))
 
-        html_path = generate_review_html(meta, out_dir)
+        # ── warnings 누적 ─────────────────────────────────────────────────────
+        all_warnings = existing["warnings"] + warnings
+
+        # ── 최종 DB 구조 ──────────────────────────────────────────────────────
+        sorted_problems = sorted(all_problems.values(), key=_problem_sort_key)
+        final_db = {
+            "textbook":    textbook,
+            "total_count": len(sorted_problems),
+            "problems":    sorted_problems,
+            "runs":        all_runs,
+            "warnings":    all_warnings,
+        }
+        with open(db_path, "w", encoding="utf-8") as f:
+            json.dump(final_db, f, ensure_ascii=False, indent=2)
+
+        html_path = generate_review_html(final_db, out_dir)
 
         done_cb({
-            "actual_count":   actual,
-            "expected_count": expected_count,
-            "last_id":        meta["last_id"],
-            "ocr_agreement":  ocr_agreement,
-            "out_dir":        out_dir,
-            "html_path":      html_path,
-            "warnings":       warnings,
+            "actual_count":    actual,
+            "expected_count":  expected_count,
+            "last_id":         last_id,
+            "ocr_agreement":   ocr_agreement,
+            "total_count":     final_db["total_count"],
+            "out_dir":         out_dir,
+            "html_path":       html_path,
+            "warnings":        warnings,
         })
 
     except Exception:
@@ -886,11 +970,11 @@ class App(tk.Tk):
 
             lines = [
                 "═══ 추출 결과 ═══",
-                f"  예상 문제:   {s['expected_count']}개",
-                f"  실제 탐지:   {s['actual_count']}개",
+                f"  이번 실행:   {s['last_id'].rstrip('0123456789') or '?'}"
+                f"  {s['last_id']} / {s['actual_count']}개",
                 count_line,
-                f"  마지막 ID:   {s['last_id']}",
                 f"  OCR 일치율:  {s['ocr_agreement']}",
+                f"  누적 DB:     총 {s['total_count']}개",
                 f"  저장 위치:   {s['out_dir']}",
                 f"  review.html: {s['html_path']}",
             ]
