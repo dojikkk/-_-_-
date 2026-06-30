@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+자이스토리 문제 분할 캡처 — GUI 베타 버전
+tkinter 기반 Windows GUI
+"""
+
+import glob
+import json
+import os
+import platform
+import shutil
+import subprocess
+import tempfile
+import threading
+import traceback
+
+import cv2
+import numpy as np
+import pytesseract
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+# ── Windows: Tesseract 기본 경로 자동 설정 ────────────────────────────────────
+if platform.system() == "Windows":
+    _tess_default = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    if os.path.isfile(_tess_default):
+        pytesseract.pytesseract.tesseract_cmd = _tess_default
+
+# ── Windows: Poppler(pdftoppm) 기본 경로 자동 설정 ───────────────────────────
+_PDFTOPPM = "pdftoppm"
+if platform.system() == "Windows":
+    _poppler_candidates = [
+        r"C:\Program Files\poppler\bin\pdftoppm.exe",
+        r"C:\poppler\bin\pdftoppm.exe",
+        r"C:\tools\poppler\bin\pdftoppm.exe",
+    ]
+    for _p in _poppler_candidates:
+        if os.path.isfile(_p):
+            _PDFTOPPM = _p
+            break
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  핵심 처리 함수들
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def render_page(pdf: str, page: int, dpi: int, tmpdir: str) -> str:
+    out = os.path.join(tmpdir, f"p{page}")
+    subprocess.run(
+        [_PDFTOPPM, "-png", "-r", str(dpi),
+         "-f", str(page), "-l", str(page), pdf, out],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    files = glob.glob(out + "*.png")
+    if not files:
+        raise RuntimeError(f"렌더 실패: page {page} — pdftoppm 경로를 확인하세요.")
+    return files[0]
+
+
+def find_anchors(img: np.ndarray, cfg: dict) -> list:
+    """매젠타 단원글자 블롭을 탐지하고 가짜 뱃지를 제거해 반환."""
+    H, W = img.shape[:2]
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, tuple(cfg["hsv_lo"]), tuple(cfg["hsv_hi"]))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (8, 8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    n, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+
+    cands = []
+    for i in range(1, n):
+        x, y, w, h, a = (int(v) for v in stats[i])
+        if y < cfg["top_ignore"]:
+            continue
+        if not (cfg["h_min"] <= h <= cfg["h_max"]):
+            continue
+        if not (cfg["w_min"] <= w <= cfg["w_max"]):
+            continue
+        if a < cfg["area_min"]:
+            continue
+        if a / (w * h) >= cfg["fill_max"]:   # 꽉 찬 원형 뱃지 제거
+            continue
+        cands.append({"x": x, "y": y, "w": w, "h": h})
+
+    # column-left 필터: 헤더는 각 단의 좌측 여백 정렬
+    gutter = W // 2
+    kept = []
+    for lo, hi in ((0, gutter), (gutter, W)):
+        col = [c for c in cands if lo <= c["x"] < hi]
+        if not col:
+            continue
+        left_edge = min(c["x"] for c in col)
+        kept += [c for c in col if c["x"] <= left_edge + cfg["left_tol"]]
+    return kept
+
+
+def order_anchors(anchors: list, W: int) -> list:
+    """왼쪽 컬럼(위→아래) → 오른쪽 컬럼(위→아래) 정렬."""
+    gutter = W // 2
+    for a in anchors:
+        a["col"] = "L" if a["x"] < gutter else "R"
+    return sorted(anchors, key=lambda a: (0 if a["col"] == "L" else 1, a["y"]))
+
+
+def ocr_number(img: np.ndarray, a: dict) -> int | None:
+    """헤더 오른쪽 숫자 OCR — 번호 확정이 아닌 검수용."""
+    H, W = img.shape[:2]
+    x0 = a["x"] + a["w"] - 2
+    x1 = min(W, a["x"] + a["w"] + 95)
+    y0 = max(0, a["y"] - 4)
+    y1 = min(H, a["y"] + a["h"] + 4)
+    roi = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    roi = cv2.resize(roi, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    roi = cv2.threshold(roi, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+    txt = pytesseract.image_to_string(
+        roi, lang="eng",
+        config="--psm 7 -c tessedit_char_whitelist=0123456789",
+    )
+    digits = "".join(c for c in txt if c.isdigit())
+    return int(digits) if digits else None
+
+
+def crop_boxes(ordered: list, img: np.ndarray, cfg: dict) -> None:
+    """각 앵커에 bbox(문제 잘림 영역) 를 in-place 로 추가."""
+    H, W = img.shape[:2]
+    gutter = W // 2
+    Ls = [a for a in ordered if a["col"] == "L"]
+    Rs = [a for a in ordered if a["col"] == "R"]
+
+    left_x0 = max(cfg["edge"], (min(a["x"] for a in Ls) - 55)) if Ls else cfg["edge"]
+    right_x1 = min(W - cfg["edge"], W - left_x0)
+    ranges = {"L": (left_x0, gutter - 12), "R": (gutter + 12, right_x1)}
+
+    for colname, lst in (("L", Ls), ("R", Rs)):
+        x0, x1 = ranges[colname]
+        for j, a in enumerate(lst):
+            y0 = max(0, a["y"] - 12)
+            y1 = lst[j + 1]["y"] - 14 if j + 1 < len(lst) else H - cfg["foot"]
+            a["bbox"] = [int(x0), int(y0), int(x1), int(y1)]
+
+
+def trim_whitespace(img_crop: np.ndarray, padding: int = 20,
+                    threshold: int = 245) -> np.ndarray:
+    """약한 흰 여백 제거. padding px 만큼 안전 여유를 남긴다."""
+    gray = cv2.cvtColor(img_crop, cv2.COLOR_BGR2GRAY)
+    mask = gray < threshold
+    rows = np.any(mask, axis=1)
+    cols = np.any(mask, axis=0)
+    if not rows.any() or not cols.any():
+        return img_crop
+    rmin, rmax = np.where(rows)[0][[0, -1]]
+    cmin, cmax = np.where(cols)[0][[0, -1]]
+    H, W = img_crop.shape[:2]
+    return img_crop[
+        max(0, rmin - padding): min(H, rmax + padding + 1),
+        max(0, cmin - padding): min(W, cmax + padding + 1),
+    ]
+
+
+def draw_overlay(img: np.ndarray, ordered: list) -> np.ndarray:
+    """디버그용: crop 박스와 문제번호를 원본 이미지에 오버레이."""
+    out = img.copy()
+    for a in ordered:
+        x0, y0, x1, y1 = a["bbox"]
+        color = (0, 0, 255) if a.get("ocr_mismatch") else (0, 160, 0)
+        cv2.rectangle(out, (x0, y0), (x1, y1), color, 3)
+        label = a["id"]
+        if a.get("ocr_mismatch"):
+            label += f"(OCR:{a['ocr']})"
+        cv2.putText(out, label, (x0 + 6, y0 + 34),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, color, 3, cv2.LINE_AA)
+    return out
+
+
+def generate_review_html(meta: dict, out_dir: str) -> str:
+    """브라우저에서 확인할 수 있는 review.html 생성."""
+    rows = []
+    for p in meta["problems"]:
+        border = "3px solid #e53e3e" if p.get("ocr_mismatch") else "2px solid #e2e8f0"
+        badge = " <span style='color:#e53e3e'>⚠ OCR불일치</span>" if p.get("ocr_mismatch") else ""
+        rows.append(
+            f'<div class="card" style="border:{border}">'
+            f'<p class="label">{p["id"]}{badge}</p>'
+            f'<img src="{p["image"]}" loading="lazy" alt="{p["id"]}">'
+            f'<p class="meta">p{p["page"]} | 컬럼 {p["column"]}</p>'
+            f"</div>"
+        )
+
+    warn_html = ""
+    if meta.get("warnings"):
+        items = "".join(f"<li>{w}</li>" for w in meta["warnings"])
+        warn_html = (
+            '<div class="warn-box"><h2>⚠ 검수 권장 항목</h2>'
+            f"<ul>{items}</ul></div>"
+        )
+
+    count_status = "✅ 개수 일치" if meta["count"] == meta["expected_count"] else (
+        f"⚠ 실제 {meta['count']}개 / 예상 {meta['expected_count']}개"
+    )
+
+    html = f"""<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>문제 검수 — {meta.get('textbook','')} {meta.get('prefix','')}단원</title>
+<style>
+  *, *::before, *::after {{ box-sizing: border-box; }}
+  body {{ font-family: 'Noto Sans KR', sans-serif; background: #f7fafc;
+          color: #2d3748; margin: 0; padding: 24px; }}
+  h1   {{ font-size: 1.4rem; margin-bottom: 12px; }}
+  .summary {{ background:#fff; border-radius:8px; padding:14px 18px;
+              margin-bottom:20px; box-shadow:0 1px 3px rgba(0,0,0,.1);
+              display:flex; flex-wrap:wrap; gap:16px; font-size:.9rem; }}
+  .summary span {{ font-weight:600; }}
+  .warn-box {{ background:#fff5f5; border:1px solid #fc8181; border-radius:8px;
+               padding:14px 18px; margin-bottom:20px; }}
+  .warn-box h2 {{ margin:0 0 8px; font-size:1rem; color:#c53030; }}
+  .warn-box ul {{ margin:0; padding-left:20px; font-size:.88rem; }}
+  .grid {{ display:flex; flex-wrap:wrap; gap:16px; }}
+  .card {{ background:#fff; border-radius:8px; padding:12px;
+           max-width:420px; box-shadow:0 1px 3px rgba(0,0,0,.08); }}
+  .card img {{ max-width:100%; display:block; border-radius:4px; }}
+  .label {{ font-weight:700; margin:0 0 8px; font-size:.95rem; }}
+  .meta  {{ font-size:.78rem; color:#718096; margin:6px 0 0; }}
+</style>
+</head>
+<body>
+<h1>문제 검수 뷰어 — {meta.get('textbook','')} · {meta.get('prefix','')}단원</h1>
+<div class="summary">
+  <div>총 추출: <span>{meta['count']}개</span></div>
+  <div>예상 문제: <span>{meta['expected_count']}개</span></div>
+  <div>상태: <span>{count_status}</span></div>
+  <div>범위: <span>{meta.get('prefix','')}{meta.get('start','')} ~ {meta.get('last_id','')}</span></div>
+  <div>OCR 일치율: <span>{meta.get('ocr_agreement','?')}</span></div>
+</div>
+{warn_html}
+<div class="grid">{''.join(rows)}</div>
+</body>
+</html>"""
+
+    path = os.path.join(out_dir, "review.html")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(html)
+    return path
+
+
+def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
+    """
+    params keys: pdf, out_dir, textbook, prefix,
+                 start_page, end_page, start_num, end_num,
+                 dpi, trim_whitespace_enabled
+    """
+    try:
+        pdf = params["pdf"]
+        out_dir = params["out_dir"]
+        textbook = params["textbook"]
+        prefix = params["prefix"]
+        start_page = params["start_page"]
+        end_page = params["end_page"]
+        start_num = params["start_num"]
+        end_num = params["end_num"]
+        dpi = params["dpi"]
+        do_trim = params["trim_whitespace_enabled"]
+
+        pages = list(range(start_page, end_page + 1))
+        expected_count = end_num - start_num + 1
+
+        s = dpi / 200.0
+        cfg = {
+            "hsv_lo":    [145, 110,  70],
+            "hsv_hi":    [165, 255, 255],
+            "top_ignore": int(150 * s),
+            "h_min":      int( 25 * s),
+            "h_max":      int( 44 * s),
+            "w_min":      int( 16 * s),
+            "w_max":      int( 44 * s),
+            "area_min":   int(250 * s * s),
+            "fill_max":   0.68,
+            "left_tol":   int( 34 * s),
+            "edge":       int(120 * s),
+            "foot":       int(110 * s),
+        }
+
+        img_dir = os.path.join(out_dir, "images")
+        dbg_dir = os.path.join(out_dir, "debug")
+        os.makedirs(img_dir, exist_ok=True)
+        os.makedirs(dbg_dir, exist_ok=True)
+
+        db, warnings = [], []
+        num = start_num
+        ocr_ok = ocr_tot = 0
+        # zero-padding 자릿수: end_num 기준
+        pad_width = len(str(end_num))
+
+        tmp = tempfile.mkdtemp()
+        try:
+            for idx, page in enumerate(pages, 1):
+                progress_cb(f"page {page} 처리 중... ({idx}/{len(pages)})")
+
+                img = cv2.imread(render_page(pdf, page, dpi, tmp))
+                if img is None:
+                    warnings.append(f"p{page}: 이미지 로드 실패")
+                    continue
+                W = img.shape[1]
+
+                anchors = find_anchors(img, cfg)
+                if not anchors:
+                    warnings.append(f"p{page}: 헤더 0개 탐지 — 검수 필요")
+                    continue
+
+                ordered = order_anchors(anchors, W)
+                crop_boxes(ordered, img, cfg)
+
+                first_num = num
+                page_mis = 0
+                for a in ordered:
+                    a["id"] = f"{prefix}{num}"
+                    a["num"] = num
+                    oc = ocr_number(img, a)
+                    a["ocr"] = oc
+                    a["ocr_mismatch"] = oc is not None and oc != num
+                    ocr_tot += 1
+                    if oc == num:
+                        ocr_ok += 1
+                    if a["ocr_mismatch"]:
+                        page_mis += 1
+                    num += 1
+
+                for a in ordered:
+                    x0, y0, x1, y1 = a["bbox"]
+                    crop = img[y0:y1, x0:x1]
+                    if do_trim and crop.size > 0:
+                        crop = trim_whitespace(crop)
+                    fname = f"{prefix}{str(a['num']).zfill(pad_width)}.png"
+                    cv2.imwrite(os.path.join(img_dir, fname), crop,
+                                [cv2.IMWRITE_PNG_COMPRESSION, 3])
+                    db.append({
+                        "id":           a["id"],
+                        "page":         page,
+                        "column":       a["col"],
+                        "bbox":         a["bbox"],
+                        "image":        f"images/{fname}",
+                        "ocr_raw":      a["ocr"],
+                        "ocr_mismatch": a["ocr_mismatch"],
+                    })
+
+                cv2.imwrite(
+                    os.path.join(dbg_dir, f"page_{page:03d}.png"),
+                    draw_overlay(img, ordered),
+                    [cv2.IMWRITE_PNG_COMPRESSION, 3],
+                )
+
+                if page_mis >= max(2, len(ordered) // 2):
+                    rng = f"{ordered[0]['id']}~{ordered[-1]['id']}"
+                    warnings.append(f"p{page}: {rng} — OCR불일치 {page_mis}개, 검수 필요")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        # 예상 개수 검증
+        actual = len(db)
+        if actual > expected_count:
+            warnings.append(
+                f"경고: 실제 탐지 {actual}개 > 예상 {expected_count}개 "
+                f"(+{actual - expected_count}) — 가짜 앵커 포함 가능성"
+            )
+        elif actual < expected_count:
+            warnings.append(
+                f"경고: 실제 탐지 {actual}개 < 예상 {expected_count}개 "
+                f"(-{expected_count - actual}) — 헤더 누락 가능성"
+            )
+
+        meta = {
+            "textbook":       textbook,
+            "prefix":         prefix,
+            "start":          start_num,
+            "end":            end_num,
+            "pages":          pages,
+            "count":          actual,
+            "expected_count": expected_count,
+            "last_id":        f"{prefix}{num - 1}",
+            "ocr_agreement":  f"{ocr_ok}/{ocr_tot}",
+            "problems":       db,
+            "warnings":       warnings,
+        }
+        with open(os.path.join(out_dir, "db.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+
+        html_path = generate_review_html(meta, out_dir)
+
+        done_cb({
+            "actual_count":    actual,
+            "expected_count":  expected_count,
+            "last_id":         meta["last_id"],
+            "ocr_agreement":   meta["ocr_agreement"],
+            "out_dir":         out_dir,
+            "html_path":       html_path,
+            "warnings":        warnings,
+        })
+
+    except Exception:
+        error_cb(traceback.format_exc())
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  GUI
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("자이스토리 문제 분할 캡처 (Beta)")
+        self.resizable(False, False)
+        self._build_ui()
+
+    # ── UI 구성 ───────────────────────────────────────────────────────────────
+    def _build_ui(self):
+        P = {"padx": 8, "pady": 4}
+        root = ttk.Frame(self, padding=16)
+        root.grid(row=0, column=0, sticky="nsew")
+
+        # ── 섹션 헬퍼 ─────────────────────────────────────────────────────────
+        def section(text, row):
+            ttk.Separator(root, orient="horizontal").grid(
+                row=row, column=0, columnspan=3, sticky="ew", pady=(12, 2))
+            ttk.Label(root, text=text, font=("", 9, "bold")).grid(
+                row=row + 1, column=0, columnspan=3, sticky="w", padx=8)
+            return row + 2
+
+        def row_entry(label, var, row, width=40):
+            ttk.Label(root, text=label).grid(row=row, column=0, sticky="w", **P)
+            ttk.Entry(root, textvariable=var, width=width).grid(
+                row=row, column=1, sticky="w", **P)
+            return row + 1
+
+        r = 0
+
+        # ── PDF / 폴더 ────────────────────────────────────────────────────────
+        r = section("▶ 파일 경로", r)
+
+        ttk.Label(root, text="원본 PDF").grid(row=r, column=0, sticky="w", **P)
+        self.pdf_var = tk.StringVar()
+        ttk.Entry(root, textvariable=self.pdf_var, width=44).grid(
+            row=r, column=1, sticky="w", **P)
+        ttk.Button(root, text="선택…", command=self._pick_pdf).grid(
+            row=r, column=2, **P)
+        r += 1
+
+        ttk.Label(root, text="출력 폴더").grid(row=r, column=0, sticky="w", **P)
+        self.out_var = tk.StringVar()
+        ttk.Entry(root, textvariable=self.out_var, width=44).grid(
+            row=r, column=1, sticky="w", **P)
+        ttk.Button(root, text="선택…", command=self._pick_out).grid(
+            row=r, column=2, **P)
+        r += 1
+
+        # ── 교재 정보 ─────────────────────────────────────────────────────────
+        r = section("▶ 교재 정보", r)
+
+        self.textbook_var = tk.StringVar(value="자이스토리 공통수학1")
+        r = row_entry("교재명", self.textbook_var, r, width=28)
+
+        self.prefix_var = tk.StringVar(value="A")
+        r = row_entry("단원 Prefix  (예: A, B, C)", self.prefix_var, r, width=6)
+
+        # ── 페이지 / 번호 범위 ────────────────────────────────────────────────
+        r = section("▶ 범위 설정", r)
+
+        # 페이지 범위를 한 줄에
+        ttk.Label(root, text="페이지 범위").grid(row=r, column=0, sticky="w", **P)
+        pg_frame = ttk.Frame(root)
+        pg_frame.grid(row=r, column=1, sticky="w", **P)
+        self.start_page_var = tk.StringVar(value="13")
+        self.end_page_var   = tk.StringVar(value="32")
+        ttk.Entry(pg_frame, textvariable=self.start_page_var, width=7).pack(side="left")
+        ttk.Label(pg_frame, text=" ~ ").pack(side="left")
+        ttk.Entry(pg_frame, textvariable=self.end_page_var,   width=7).pack(side="left")
+        r += 1
+
+        # 번호 범위를 한 줄에
+        ttk.Label(root, text="문제번호 범위").grid(row=r, column=0, sticky="w", **P)
+        num_frame = ttk.Frame(root)
+        num_frame.grid(row=r, column=1, sticky="w", **P)
+        self.start_num_var = tk.StringVar(value="39")
+        self.end_num_var   = tk.StringVar(value="158")
+        ttk.Entry(num_frame, textvariable=self.start_num_var, width=7).pack(side="left")
+        ttk.Label(num_frame, text=" ~ ").pack(side="left")
+        ttk.Entry(num_frame, textvariable=self.end_num_var,   width=7).pack(side="left")
+        self.expected_label = ttk.Label(num_frame, text="", foreground="gray")
+        self.expected_label.pack(side="left", padx=8)
+        for v in (self.start_num_var, self.end_num_var):
+            v.trace_add("write", self._update_expected)
+        r += 1
+        self._update_expected()
+
+        # ── 옵션 ──────────────────────────────────────────────────────────────
+        r = section("▶ 옵션", r)
+
+        ttk.Label(root, text="해상도 (DPI)").grid(row=r, column=0, sticky="w", **P)
+        self.dpi_var = tk.StringVar(value="300")
+        ttk.Combobox(root, textvariable=self.dpi_var,
+                     values=["200", "300", "400"],
+                     width=6, state="readonly").grid(row=r, column=1, sticky="w", **P)
+        r += 1
+
+        self.trim_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(root, text="crop 후 흰 여백 자동 제거 (약한 trim)",
+                        variable=self.trim_var).grid(
+            row=r, column=0, columnspan=3, sticky="w", **P)
+        r += 1
+
+        # ── 실행 ──────────────────────────────────────────────────────────────
+        ttk.Separator(root, orient="horizontal").grid(
+            row=r, column=0, columnspan=3, sticky="ew", pady=(12, 2))
+        r += 1
+        self.run_btn = ttk.Button(root, text="▶  문제 추출 시작",
+                                   command=self._start)
+        self.run_btn.grid(row=r, column=0, columnspan=3, pady=10, ipadx=16, ipady=4)
+        r += 1
+
+        # ── 진행 상황 ─────────────────────────────────────────────────────────
+        self.progress_var = tk.StringVar(value="대기 중...")
+        ttk.Label(root, textvariable=self.progress_var,
+                  foreground="#2b6cb0").grid(
+            row=r, column=0, columnspan=3, sticky="w", **P)
+        r += 1
+
+        self.progress_bar = ttk.Progressbar(root, mode="indeterminate", length=460)
+        self.progress_bar.grid(row=r, column=0, columnspan=3, sticky="ew", **P)
+        r += 1
+
+        # ── 결과 ──────────────────────────────────────────────────────────────
+        self.result_text = tk.Text(root, height=9, width=62,
+                                   state="disabled", wrap="word",
+                                   font=("Consolas", 9))
+        self.result_text.grid(row=r, column=0, columnspan=3, **P)
+        r += 1
+
+    # ── 헬퍼 ──────────────────────────────────────────────────────────────────
+    def _update_expected(self, *_):
+        try:
+            sn = int(self.start_num_var.get())
+            en = int(self.end_num_var.get())
+            cnt = en - sn + 1
+            self.expected_label.config(text=f"→ 예상 {cnt}개")
+        except ValueError:
+            self.expected_label.config(text="")
+
+    def _pick_pdf(self):
+        path = filedialog.askopenfilename(
+            title="교재 PDF를 선택하세요",
+            filetypes=[("PDF 파일", "*.pdf"), ("모든 파일", "*.*")],
+        )
+        if not path:
+            return
+        self.pdf_var.set(path)
+        if not self.out_var.get():
+            default = os.path.join(os.path.dirname(path), "problem_db_output")
+            self.out_var.set(default)
+
+    def _pick_out(self):
+        path = filedialog.askdirectory(title="출력 폴더 선택")
+        if path:
+            self.out_var.set(path)
+
+    def _validate(self) -> bool:
+        errors = []
+        if not self.pdf_var.get() or not os.path.isfile(self.pdf_var.get()):
+            errors.append("유효한 PDF 파일을 선택해주세요.")
+        if not self.out_var.get():
+            errors.append("출력 폴더를 선택해주세요.")
+        if not self.prefix_var.get().strip():
+            errors.append("단원 Prefix를 입력해주세요.")
+        int_fields = [
+            ("시작 페이지",    self.start_page_var),
+            ("끝 페이지",      self.end_page_var),
+            ("시작 문제번호",  self.start_num_var),
+            ("끝 문제번호",    self.end_num_var),
+        ]
+        for label, var in int_fields:
+            try:
+                int(var.get())
+            except ValueError:
+                errors.append(f"'{label}'에 유효한 숫자를 입력해주세요.")
+        if errors:
+            messagebox.showerror("입력 오류", "\n".join(errors))
+            return False
+        if int(self.end_page_var.get()) < int(self.start_page_var.get()):
+            messagebox.showerror("입력 오류", "끝 페이지가 시작 페이지보다 작습니다.")
+            return False
+        if int(self.end_num_var.get()) < int(self.start_num_var.get()):
+            messagebox.showerror("입력 오류", "끝 문제번호가 시작 문제번호보다 작습니다.")
+            return False
+        return True
+
+    def _start(self):
+        if not self._validate():
+            return
+        self.run_btn.config(state="disabled")
+        self.progress_bar.start(10)
+        self._set_result("")
+
+        params = {
+            "pdf":                    self.pdf_var.get(),
+            "out_dir":                self.out_var.get(),
+            "textbook":               self.textbook_var.get(),
+            "prefix":                 self.prefix_var.get().strip(),
+            "start_page":             int(self.start_page_var.get()),
+            "end_page":               int(self.end_page_var.get()),
+            "start_num":              int(self.start_num_var.get()),
+            "end_num":                int(self.end_num_var.get()),
+            "dpi":                    int(self.dpi_var.get()),
+            "trim_whitespace_enabled": self.trim_var.get(),
+        }
+        threading.Thread(
+            target=run_segmentation,
+            args=(params, self._on_progress, self._on_done, self._on_error),
+            daemon=True,
+        ).start()
+
+    # ── 콜백 (백그라운드 스레드 → UI 스레드) ─────────────────────────────────
+    def _on_progress(self, msg: str):
+        self.after(0, lambda: self.progress_var.set(msg))
+
+    def _on_done(self, s: dict):
+        def _update():
+            self.progress_bar.stop()
+            self.run_btn.config(state="normal")
+            self.progress_var.set("✅ 완료!")
+
+            diff = s["actual_count"] - s["expected_count"]
+            if diff == 0:
+                count_line = "  개수 일치 (정상)"
+            elif diff > 0:
+                count_line = f"  ⚠ 실제 {s['actual_count']}개 — 가짜 앵커 포함 가능성 (+{diff})"
+            else:
+                count_line = f"  ⚠ 실제 {s['actual_count']}개 — 헤더 누락 가능성 ({diff})"
+
+            lines = [
+                "═══ 추출 결과 ═══",
+                f"  예상 문제:   {s['expected_count']}개",
+                f"  실제 탐지:   {s['actual_count']}개",
+                count_line,
+                f"  마지막 ID:   {s['last_id']}",
+                f"  OCR 일치율:  {s['ocr_agreement']}",
+                f"  저장 위치:   {s['out_dir']}",
+                f"  review.html: {s['html_path']}",
+            ]
+            if s["warnings"]:
+                lines.append("\n[검수 권장]")
+                for w in s["warnings"]:
+                    lines.append(f"  · {w}")
+            self._set_result("\n".join(lines))
+        self.after(0, _update)
+
+    def _on_error(self, msg: str):
+        def _update():
+            self.progress_bar.stop()
+            self.run_btn.config(state="normal")
+            self.progress_var.set("❌ 오류 발생")
+            self._set_result(f"오류 상세:\n{msg}")
+            messagebox.showerror("실행 오류", msg[:600])
+        self.after(0, _update)
+
+    def _set_result(self, text: str):
+        self.result_text.config(state="normal")
+        self.result_text.delete("1.0", "end")
+        self.result_text.insert("1.0", text)
+        self.result_text.config(state="disabled")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+if __name__ == "__main__":
+    App().mainloop()
