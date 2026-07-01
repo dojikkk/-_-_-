@@ -5,20 +5,22 @@
 
 ---
 
-## 필요한 외부 프로그램 (반드시 설치)
+## 필요한 외부 프로그램
 
-### 1. Tesseract OCR
-- 다운로드: https://github.com/UB-Mannheim/tesseract/wiki
-- 설치 경로: `C:\Program Files\Tesseract-OCR\tesseract.exe` (기본값 사용 권장)
-- Language data: 설치 시 **English** 체크 (숫자 OCR에만 사용)
-
-### 2. Poppler (pdftoppm)
+### 필수: Poppler (pdftoppm)
 - 다운로드: https://github.com/oschwartz10612/poppler-windows/releases
 - 압축 해제 후 `bin` 폴더를 다음 경로 중 하나에 놓는다:
   - `C:\Program Files\poppler\bin\`
   - `C:\poppler\bin\`
   - `C:\tools\poppler\bin\`
 - 또는 시스템 PATH에 `bin` 폴더를 추가한다.
+- 경로를 자동 탐색하며, 찾지 못하면 GUI에서 직접 선택할 수 있다.
+
+### 선택: Tesseract OCR
+- 문제번호 OCR 검수에만 사용된다. **없어도 문제 추출 자체는 정상 동작한다.**
+- 다운로드: https://github.com/UB-Mannheim/tesseract/wiki
+- 설치 경로: `C:\Program Files\Tesseract-OCR\tesseract.exe` (기본값 사용 권장)
+- Language data: 설치 시 **English** 체크
 
 ---
 
@@ -45,6 +47,8 @@ python problem_segmenter_gui.py
 
 | 항목 | 설명 | 예시 |
 |------|------|------|
+| Poppler 경로 | pdftoppm.exe 경로 (자동 탐색, 실패 시 직접 입력) | `C:\poppler\bin\pdftoppm.exe` |
+| Tesseract 경로 | tesseract.exe 경로 (선택, 자동 탐색) | `C:\Program Files\Tesseract-OCR\tesseract.exe` |
 | 원본 PDF | 교재 스캔 PDF 파일 | `자이스토리_공통수학1.pdf` |
 | 출력 폴더 | 결과 저장 폴더 | `./problem_db_output` |
 | 교재명 | 메타데이터에 기록되는 이름 | `자이스토리 공통수학1` |
@@ -53,11 +57,13 @@ python problem_segmenter_gui.py
 | 문제번호 범위 | 예상 문제 번호 (시작 ~ 끝) | `39 ~ 158` |
 | 해상도 DPI | 렌더링 품질. 기본 300 권장 | `200 / 300 / 400` |
 | 흰 여백 제거 | crop 후 바깥 흰 여백을 약하게 제거 | 기본 켜짐 |
+| 위쪽 여백 | 헤더 위로 포함할 여백 (px, 200DPI 기준) | `8` |
+| 다음 문제 전 아래 컷 | 다음 문제 헤더 바로 위 여백을 얼마나 자를지 (px, 200DPI 기준) | `30` |
+| 마지막 문제 추가 컷 | 각 열의 마지막 문제 아래를 추가로 자를 양 (px, 200DPI 기준) | `100` |
 
-### 예상 문제 수 계산
+> 정답/해설이 잘린다면 **마지막 문제 추가 컷**을 120~150으로 늘린다.
 
-끝 번호 − 시작 번호 + 1 = 예상 개수  
-실제 탐지 개수와 비교해 경고를 표시한다.
+단원을 실행할 때마다 결과가 `db.json`에 누적된다. 같은 Prefix로 다시 실행하면 해당 단원 데이터를 덮어쓴다.
 
 ---
 
@@ -70,34 +76,52 @@ python problem_segmenter_gui.py
     A040.png
     ...
   debug/
-    page_013.png  ← 원본 페이지 + crop 박스 오버레이
-    page_014.png
-    ...
-  db.json         ← 전체 메타데이터
+    A/
+      page_013.png  ← 원본 페이지 + crop 박스 오버레이
+    B/
+      page_033.png
+  db.json         ← 전체 메타데이터 (단원 누적)
   review.html     ← 브라우저 검수 뷰어
 ```
 
 ### db.json 구조
 
+단원을 실행할 때마다 `runs`와 `problems`에 누적된다.
+
 ```json
 {
   "textbook": "자이스토리 공통수학1",
-  "prefix": "A",
-  "start": 39,
-  "end": 158,
-  "count": 120,
-  "expected_count": 120,
-  "last_id": "A158",
-  "ocr_agreement": "115/120",
+  "total_count": 240,
   "problems": [
     {
       "id": "A39",
+      "prefix": "A",
       "page": 13,
       "column": "L",
       "bbox": [120, 200, 560, 480],
       "image": "images/A039.png",
       "ocr_raw": 39,
-      "ocr_mismatch": false
+      "ocr_mismatch": false,
+      "is_last_in_column": false,
+      "last_problem_extra_cut": 0
+    }
+  ],
+  "runs": [
+    {
+      "prefix": "A",
+      "start": 39,
+      "end": 158,
+      "pages": [13, 14, "..."],
+      "count": 120,
+      "expected_count": 120,
+      "last_id": "A158",
+      "ocr_agreement": "115/120",
+      "crop_settings": {
+        "top_padding": 8,
+        "bottom_cut_before_next": 30,
+        "last_extra_cut": 100,
+        "dpi": 300
+      }
     }
   ],
   "warnings": []
@@ -127,8 +151,8 @@ exe를 다른 PC에서 실행할 때도 위 두 프로그램을 별도로 설치
 3. 크기/채움비/열 위치 필터로 가짜 뱃지 제거
 4. 왼쪽 열(위→아래) → 오른쪽 열(위→아래) 순서로 정렬
 5. 시작 번호부터 연속 번호 부여 (OCR 미사용)
-6. Tesseract로 OCR 숫자를 읽어 배정 번호와 비교 (검수용 경고만)
-7. 문제별 PNG 저장 + db.json + review.html + debug overlay 저장
+6. Tesseract로 OCR 숫자를 읽어 배정 번호와 비교 (검수용 경고만, 선택)
+7. 문제별 PNG 저장 + db.json 누적 + review.html + debug overlay 저장
 
 ---
 

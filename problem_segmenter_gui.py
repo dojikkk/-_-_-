@@ -535,17 +535,6 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
         if os.path.isfile(db_path):
             with open(db_path, encoding="utf-8") as f:
                 existing = json.load(f)
-            # 구버전(단일 run) 포맷 호환 처리
-            if "runs" not in existing:
-                old_run = {k: v for k, v in existing.items()
-                           if k not in ("problems", "warnings")}
-                existing = {
-                    "textbook":    existing.get("textbook", textbook),
-                    "total_count": 0,
-                    "problems":    existing.get("problems", []),
-                    "runs":        [old_run] if old_run else [],
-                    "warnings":    existing.get("warnings", []),
-                }
         else:
             existing = {
                 "textbook":    textbook,
