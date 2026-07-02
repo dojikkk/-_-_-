@@ -22,6 +22,31 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 
+# px, 200DPI 기준 (다른 dpi는 자동 비례) — 고정값, GUI에서 변경 불가
+TOP_PADDING             = 8
+BOTTOM_CUT_BEFORE_NEXT  = 70
+LAST_PROBLEM_EXTRA_CUT  = 150
+
+
+def imwrite_unicode(path: str, img: np.ndarray, params: list | None = None) -> bool:
+    """cv2.imwrite는 Windows에서 경로에 한글 등이 섞이면 조용히 실패한다.
+    imencode + 파이썬 파일 쓰기로 우회."""
+    ext = os.path.splitext(path)[1]
+    ok, buf = cv2.imencode(ext, img, params or [])
+    if not ok:
+        return False
+    buf.tofile(path)
+    return True
+
+
+def imread_unicode(path: str) -> np.ndarray | None:
+    """cv2.imread의 한글 경로 문제를 np.fromfile + imdecode로 우회."""
+    if not os.path.isfile(path):
+        return None
+    data = np.fromfile(path, dtype=np.uint8)
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 #  외부 도구 탐색 및 의존성 검사
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -241,9 +266,21 @@ def crop_boxes(ordered: list, img: np.ndarray, cfg: dict) -> None:
     Ls = [a for a in ordered if a["col"] == "L"]
     Rs = [a for a in ordered if a["col"] == "R"]
 
+    # L/R 크롭 여백 미세조정 (px, 200dpi 기준 · 다른 dpi는 자동 비례)
+    L_RIGHT_TRIM   = 15   # L 추출본: 오른쪽(가운데 쪽)을 이만큼 더 깎아냄
+    L_LEFT_MARGIN  = 15   # L 추출본: 왼쪽 여백을 이만큼 늘림
+    R_LEFT_TRIM    = 15   # R 추출본: 왼쪽(가운데 쪽)을 이만큼 더 깎아냄
+    R_RIGHT_MARGIN = 15   # R 추출본: 오른쪽 여백을 이만큼 늘림
+    scale = cfg["edge"] / 120.0
+
     left_x0 = max(cfg["edge"], (min(a["x"] for a in Ls) - 55)) if Ls else cfg["edge"]
     right_x1 = min(W - cfg["edge"], W - left_x0)
-    ranges = {"L": (left_x0, gutter - 12), "R": (gutter + 12, right_x1)}
+    ranges = {
+        "L": (max(0, left_x0 - int(L_LEFT_MARGIN * scale)),
+              gutter - 12 - int(L_RIGHT_TRIM * scale)),
+        "R": (gutter + 12 + int(R_LEFT_TRIM * scale),
+              min(W, right_x1 + int(R_RIGHT_MARGIN * scale))),
+    }
 
     min_h = cfg.get("min_crop_height", int(80 * (cfg["foot"] / 110)))
 
@@ -277,20 +314,6 @@ def trim_whitespace(img_crop: np.ndarray, padding: int = 20,
         max(0, rmin - padding): min(H, rmax + padding + 1),
         max(0, cmin - padding): min(W, cmax + padding + 1),
     ]
-
-
-def draw_overlay(img: np.ndarray, ordered: list) -> np.ndarray:
-    out = img.copy()
-    for a in ordered:
-        x0, y0, x1, y1 = a["bbox"]
-        color = (0, 0, 255) if a.get("ocr_mismatch") else (0, 160, 0)
-        cv2.rectangle(out, (x0, y0), (x1, y1), color, 3)
-        label = a["id"]
-        if a.get("ocr_mismatch"):
-            label += f"(OCR:{a['ocr']})"
-        cv2.putText(out, label, (x0 + 6, y0 + 34),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, color, 3, cv2.LINE_AA)
-    return out
 
 
 def _problem_sort_key(p: dict):
@@ -440,9 +463,9 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
         }
 
         img_dir = os.path.join(out_dir, "images")
-        dbg_dir = os.path.join(out_dir, "debug", prefix)
+        pages_dir = os.path.join(out_dir, "pages", prefix)
         os.makedirs(img_dir, exist_ok=True)
-        os.makedirs(dbg_dir, exist_ok=True)
+        os.makedirs(pages_dir, exist_ok=True)
 
         db, warnings = [], []
         num = start_num
@@ -488,12 +511,13 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
                     if do_trim and crop.size > 0:
                         crop = trim_whitespace(crop)
                     fname = f"{prefix}{str(a['num']).zfill(pad_width)}.png"
-                    cv2.imwrite(os.path.join(img_dir, fname), crop,
-                                [cv2.IMWRITE_PNG_COMPRESSION, 3])
+                    imwrite_unicode(os.path.join(img_dir, fname), crop,
+                                     [cv2.IMWRITE_PNG_COMPRESSION, 3])
                     db.append({
                         "id":                     a["id"],
                         "prefix":                 prefix,
                         "page":                   page,
+                        "page_image":             f"pages/{prefix}/page_{page:03d}.png",
                         "column":                 a["col"],
                         "bbox":                   a["bbox"],
                         "image":                  f"images/{fname}",
@@ -503,9 +527,9 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
                         "last_problem_extra_cut": params["last_extra_cut"] if a["is_last_in_column"] else 0,
                     })
 
-                cv2.imwrite(
-                    os.path.join(dbg_dir, f"page_{page:03d}.png"),
-                    draw_overlay(img, ordered),
+                imwrite_unicode(
+                    os.path.join(pages_dir, f"page_{page:03d}.png"),
+                    img,
                     [cv2.IMWRITE_PNG_COMPRESSION, 3],
                 )
 
@@ -738,28 +762,12 @@ class App(tk.Tk):
             row=r, column=0, columnspan=3, sticky="w", **P)
         r += 1
 
-        ttk.Label(root, text="위쪽 여백\n(px, 200DPI 기준)").grid(
-            row=r, column=0, sticky="w", **P)
-        self.top_padding_var = tk.StringVar(value="8")
-        ttk.Entry(root, textvariable=self.top_padding_var, width=6).grid(
-            row=r, column=1, sticky="w", **P)
-        r += 1
-
-        ttk.Label(root, text="다음 문제 전 아래 컷\n(px, 200DPI 기준)").grid(
-            row=r, column=0, sticky="w", **P)
-        self.bottom_cut_var = tk.StringVar(value="30")
-        ttk.Entry(root, textvariable=self.bottom_cut_var, width=6).grid(
-            row=r, column=1, sticky="w", **P)
-        r += 1
-
-        ttk.Label(root, text="마지막 문제 추가 컷\n(px, 200DPI 기준)").grid(
-            row=r, column=0, sticky="w", **P)
-        self.last_extra_cut_var = tk.StringVar(value="100")
-        ttk.Entry(root, textvariable=self.last_extra_cut_var, width=6).grid(
-            row=r, column=1, sticky="w", **P)
-        ttk.Label(root, text="↑ 정답/해설이 잘리면 120~150으로 늘리세요",
-                  foreground="gray", font=("", 8)).grid(
-            row=r, column=2, sticky="w", **P)
+        ttk.Label(
+            root,
+            text=(f"위쪽 여백 {TOP_PADDING} · 다음 문제 전 아래 컷 {BOTTOM_CUT_BEFORE_NEXT} · "
+                  f"마지막 문제 추가 컷 {LAST_PROBLEM_EXTRA_CUT}  (px, 200DPI 기준 · 고정값)"),
+            foreground="gray", font=("", 8),
+        ).grid(row=r, column=0, columnspan=3, sticky="w", **P)
         r += 1
 
         # ── 실행 ──────────────────────────────────────────────────────────────
@@ -903,12 +911,6 @@ class App(tk.Tk):
         self.progress_bar.start(10)
         self._set_result("")
 
-        def _int_or(var, default):
-            try:
-                return int(var.get())
-            except ValueError:
-                return default
-
         params = {
             "pdf":                     self.pdf_var.get(),
             "out_dir":                 self.out_var.get(),
@@ -920,9 +922,9 @@ class App(tk.Tk):
             "end_num":                 int(self.end_num_var.get()),
             "dpi":                     int(self.dpi_var.get()),
             "trim_whitespace_enabled":  self.trim_var.get(),
-            "top_padding":              _int_or(self.top_padding_var, 8),
-            "bottom_cut_before_next":   _int_or(self.bottom_cut_var, 30),
-            "last_extra_cut":           _int_or(self.last_extra_cut_var, 100),
+            "top_padding":              TOP_PADDING,
+            "bottom_cut_before_next":   BOTTOM_CUT_BEFORE_NEXT,
+            "last_extra_cut":           LAST_PROBLEM_EXTRA_CUT,
             "pdftoppm_cmd":             dep["pdftoppm_cmd"],
             "tess_path":               dep["tess_path"],
         }
