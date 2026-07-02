@@ -27,6 +27,15 @@ TOP_PADDING             = 8
 BOTTOM_CUT_BEFORE_NEXT  = 70
 LAST_PROBLEM_EXTRA_CUT  = 150
 
+# ── adaptive bottom cut: 비정상적으로 긴 crop에서만 흰 공백 band를 찾아 y1을 줄인다.
+# 색상 판정은 쓰지 않는다 (grayscale 밝기만 사용). 못 찾으면 원본 bbox를 그대로 둔다 (fail-safe).
+# px, 200DPI 기준 — 다른 dpi는 scale = dpi / 200.0 로 비례 조정.
+LONG_ABS_HEIGHT_200DPI      = 500     # crop 높이가 이 값을 넘으면 suspicious 후보
+LONG_RATIO                  = 1.7     # 또는 같은 컬럼 median 높이의 이 배율을 넘으면 suspicious 후보
+MIN_CONTENT_HEIGHT_200DPI   = 150     # anchor 아래 이 높이 이전에서는 band를 찾지 않음 (문제 본문 보호)
+MIN_BLANK_HEIGHT_200DPI     = 45      # 이만큼 연속으로 비어 있어야 '흰 공백 band'로 인정
+NON_WHITE_RATIO_THRESHOLD   = 0.008   # 한 행에서 이 비율보다 non-white 픽셀이 적으면 '빈 행'으로 간주
+
 
 def imwrite_unicode(path: str, img: np.ndarray, params: list | None = None) -> bool:
     """cv2.imwrite는 Windows에서 경로에 한글 등이 섞이면 조용히 실패한다.
@@ -165,7 +174,7 @@ def render_page(pdf: str, page: int, dpi: int, tmpdir: str,
                 pdftoppm_cmd: str) -> str:
     out = os.path.join(tmpdir, f"p{page}")
     try:
-        result = subprocess.run(
+        subprocess.run(
             [pdftoppm_cmd, "-png", "-r", str(dpi),
              "-f", str(page), "-l", str(page), pdf, out],
             check=True,
@@ -194,7 +203,7 @@ def render_page(pdf: str, page: int, dpi: int, tmpdir: str,
 
 def find_anchors(img: np.ndarray, cfg: dict) -> list:
     """매젠타 단원글자 블롭을 탐지하고 가짜 뱃지를 제거해 반환."""
-    H, W = img.shape[:2]
+    W = img.shape[1]
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, tuple(cfg["hsv_lo"]), tuple(cfg["hsv_hi"]))
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (8, 8))
@@ -298,6 +307,80 @@ def crop_boxes(ordered: list, img: np.ndarray, cfg: dict) -> None:
             a["is_last_in_column"] = is_last
 
 
+def _find_blank_band_y(img: np.ndarray, x0: int, x1: int, y0: int, y1: int,
+                       min_content_height: int, min_blank_height: int,
+                       non_white_ratio_threshold: float) -> int | None:
+    """
+    [y0:y1, x0:x1] 영역을 위에서 아래로 스캔해 min_content_height 이후
+    최초로 등장하는, 충분히 긴 '흰 공백 band'의 시작 y좌표(절대좌표)를 반환.
+    색상은 보지 않고 grayscale 밝기(non-white 픽셀 비율)만 사용한다.
+    조건을 만족하는 band가 없으면 None.
+    """
+    region = img[y0:y1, x0:x1]
+    h = region.shape[0]
+    if h <= min_content_height or region.size == 0:
+        return None
+
+    gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
+    non_white_ratio = (gray < 245).mean(axis=1)
+    is_blank_row = non_white_ratio < non_white_ratio_threshold
+
+    run_start = None
+    for i in range(min_content_height, h):
+        if is_blank_row[i]:
+            if run_start is None:
+                run_start = i
+            if i - run_start + 1 >= min_blank_height:
+                return y0 + run_start
+        else:
+            run_start = None
+    return None
+
+
+def compute_run_column_medians(all_anchors: list) -> dict:
+    """
+    이번 실행(run) 전체(모든 페이지)에 걸친 컬럼(L/R)별 crop 높이 median을 계산한다.
+    페이지 하나, 컬럼 하나 안에는 문제가 2~3개뿐인 경우가 많아 그 지역 median은
+    이상치(긴 crop) 자신에 의해 쉽게 오염된다 — 표본을 run 전체로 넓혀 이를 방지한다.
+    """
+    heights: dict[str, list] = {"L": [], "R": []}
+    for a in all_anchors:
+        y0, y1 = a["bbox"][1], a["bbox"][3]
+        heights[a["col"]].append(y1 - y0)
+    return {col: float(np.median(hs)) for col, hs in heights.items() if hs}
+
+
+def apply_adaptive_bottom_cut_to_crop(a: dict, crop: np.ndarray, cfg: dict,
+                                      median_height: float) -> np.ndarray:
+    """
+    이미 추출된 단일 문제 crop에 대해, 비정상적으로 길 때만 내부의 긴 흰 공백 band를
+    찾아 crop과 bbox의 y1을 함께 줄인다.
+    - 모든 문제에 적용하지 않는다 (suspicious한 것만).
+    - 마지막 문제 전용이 아니다 (컬럼 내 어떤 위치든 대상이 될 수 있다).
+    - band를 못 찾으면 원본 crop을 그대로 반환한다 (fail-safe = 안 자르기).
+    a["adaptive_cut_applied"](bool)을 in-place로 설정한다.
+    """
+    crop_height = crop.shape[0]
+    suspicious_threshold = max(cfg["long_abs_height"], median_height * cfg["long_ratio"])
+
+    a["adaptive_cut_applied"] = False
+    if crop_height <= suspicious_threshold:
+        return crop
+
+    band_y = _find_blank_band_y(
+        crop, 0, crop.shape[1], 0, crop_height,
+        min_content_height=cfg["min_content_height"],
+        min_blank_height=cfg["min_blank_height"],
+        non_white_ratio_threshold=cfg["non_white_ratio_threshold"],
+    )
+    if band_y is None:
+        return crop
+
+    a["bbox"][3] = a["bbox"][1] + band_y
+    a["adaptive_cut_applied"] = True
+    return crop[:band_y, :]
+
+
 def trim_whitespace(img_crop: np.ndarray, padding: int = 20,
                     threshold: int = 245) -> np.ndarray:
     """약한 흰 여백 제거. padding px 만큼 안전 여유를 남긴다."""
@@ -343,9 +426,10 @@ def generate_review_html(db: dict, out_dir: str) -> str:
             border = "3px solid #e53e3e" if p.get("ocr_mismatch") else "2px solid #e2e8f0"
             badge  = " <span style='color:#e53e3e'>⚠ OCR불일치</span>" if p.get("ocr_mismatch") else ""
             last_badge = " <span style='color:#805ad5'>★마지막</span>" if p.get("is_last_in_column") else ""
+            adaptive_badge = " <span style='color:#2f855a'>✂자동컷</span>" if p.get("adaptive_cut_applied") else ""
             cards.append(
                 f'<div class="card" style="border:{border}">'
-                f'<p class="label">{p["id"]}{badge}{last_badge}</p>'
+                f'<p class="label">{p["id"]}{badge}{last_badge}{adaptive_badge}</p>'
                 f'<img src="{p["image"]}" loading="lazy" alt="{p["id"]}">'
                 f'<p class="meta">p{p["page"]} | 컬럼 {p["column"]}</p>'
                 f"</div>"
@@ -452,7 +536,7 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
             "w_min":                   int( 16 * s),
             "w_max":                   int( 44 * s),
             "area_min":                int(250 * s * s),
-            "fill_max":                0.68,
+            "fill_max":                0.78,
             "left_tol":                int( 34 * s),
             "edge":                    int(120 * s),
             "foot":                    int(110 * s),
@@ -460,6 +544,11 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
             "bottom_cut_before_next":  int(params["bottom_cut_before_next"] * s),
             "last_problem_extra_cut":  int(params["last_extra_cut"] * s),
             "min_crop_height":         int(80 * s),
+            "long_abs_height":         int(LONG_ABS_HEIGHT_200DPI * s),
+            "long_ratio":              LONG_RATIO,
+            "min_content_height":      int(MIN_CONTENT_HEIGHT_200DPI * s),
+            "min_blank_height":        int(MIN_BLANK_HEIGHT_200DPI * s),
+            "non_white_ratio_threshold": NON_WHITE_RATIO_THRESHOLD,
         }
 
         img_dir = os.path.join(out_dir, "images")
@@ -468,6 +557,9 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
         os.makedirs(pages_dir, exist_ok=True)
 
         db, warnings = [], []
+        # adaptive bottom cut은 run 전체(모든 페이지) 기준 median이 필요하므로,
+        # 1단계에서는 bbox/OCR/crop만 모아두고 최종 crop+저장은 2단계에서 처리한다.
+        pending: list = []   # [{"anchor": a, "page": page, "crop": np.ndarray}, ...]
         num = start_num
         ocr_ok = ocr_tot = 0
 
@@ -476,7 +568,7 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
             for idx, page in enumerate(pages, 1):
                 progress_cb(f"page {page} 처리 중... ({idx}/{len(pages)})")
 
-                img = cv2.imread(render_page(pdf, page, dpi, tmp, pdftoppm_cmd))
+                img = imread_unicode(render_page(pdf, page, dpi, tmp, pdftoppm_cmd))
                 if img is None:
                     warnings.append(f"p{page}: 이미지 로드 실패")
                     continue
@@ -507,24 +599,10 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
 
                 for a in ordered:
                     x0, y0, x1, y1 = a["bbox"]
-                    crop = img[y0:y1, x0:x1]
-                    if do_trim and crop.size > 0:
-                        crop = trim_whitespace(crop)
-                    fname = f"{prefix}{str(a['num']).zfill(pad_width)}.png"
-                    imwrite_unicode(os.path.join(img_dir, fname), crop,
-                                     [cv2.IMWRITE_PNG_COMPRESSION, 3])
-                    db.append({
-                        "id":                     a["id"],
-                        "prefix":                 prefix,
-                        "page":                   page,
-                        "page_image":             f"pages/{prefix}/page_{page:03d}.png",
-                        "column":                 a["col"],
-                        "bbox":                   a["bbox"],
-                        "image":                  f"images/{fname}",
-                        "ocr_raw":                a["ocr"],
-                        "ocr_mismatch":           a["ocr_mismatch"],
-                        "is_last_in_column":      a["is_last_in_column"],
-                        "last_problem_extra_cut": params["last_extra_cut"] if a["is_last_in_column"] else 0,
+                    pending.append({
+                        "anchor": a,
+                        "page":   page,
+                        "crop":   img[y0:y1, x0:x1].copy(),
                     })
 
                 imwrite_unicode(
@@ -538,6 +616,34 @@ def run_segmentation(params: dict, progress_cb, done_cb, error_cb) -> None:
                     warnings.append(f"p{page}: {rng} — OCR불일치 {page_mis}개, 검수 필요")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+        # ── 2단계: run 전체 컬럼별 median 기준으로 adaptive bottom cut 적용 후 저장 ──
+        run_medians = compute_run_column_medians([p["anchor"] for p in pending])
+        for i, p in enumerate(pending, 1):
+            if i == 1 or i % 10 == 0 or i == len(pending):
+                progress_cb(f"이미지 저장 및 자동 컷 검사 중... ({i}/{len(pending)})")
+            a, page, crop = p["anchor"], p["page"], p["crop"]
+            median_height = run_medians.get(a["col"], crop.shape[0])
+            crop = apply_adaptive_bottom_cut_to_crop(a, crop, cfg, median_height)
+            if do_trim and crop.size > 0:
+                crop = trim_whitespace(crop)
+            fname = f"{prefix}{str(a['num']).zfill(pad_width)}.png"
+            imwrite_unicode(os.path.join(img_dir, fname), crop,
+                             [cv2.IMWRITE_PNG_COMPRESSION, 3])
+            db.append({
+                "id":                     a["id"],
+                "prefix":                 prefix,
+                "page":                   page,
+                "page_image":             f"pages/{prefix}/page_{page:03d}.png",
+                "column":                 a["col"],
+                "bbox":                   a["bbox"],
+                "image":                  f"images/{fname}",
+                "ocr_raw":                a["ocr"],
+                "ocr_mismatch":           a["ocr_mismatch"],
+                "is_last_in_column":      a["is_last_in_column"],
+                "last_problem_extra_cut": params["last_extra_cut"] if a["is_last_in_column"] else 0,
+                "adaptive_cut_applied":   a.get("adaptive_cut_applied", False),
+            })
 
         actual = len(db)
         if actual > expected_count:
@@ -790,10 +896,16 @@ class App(tk.Tk):
         self.progress_bar.grid(row=r, column=0, columnspan=3, sticky="ew", **P)
         r += 1
 
-        self.result_text = tk.Text(root, height=9, width=62,
+        result_frame = ttk.Frame(root)
+        result_frame.grid(row=r, column=0, columnspan=3, **P)
+        self.result_text = tk.Text(result_frame, height=9, width=60,
                                    state="disabled", wrap="word",
                                    font=("Consolas", 9))
-        self.result_text.grid(row=r, column=0, columnspan=3, **P)
+        result_scroll = ttk.Scrollbar(result_frame, orient="vertical",
+                                       command=self.result_text.yview)
+        self.result_text.config(yscrollcommand=result_scroll.set)
+        self.result_text.pack(side="left", fill="both", expand=True)
+        result_scroll.pack(side="left", fill="y")
 
     # ── 시작 시 의존성 상태 표시 ──────────────────────────────────────────────
     def _check_deps_on_startup(self):
